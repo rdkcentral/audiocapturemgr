@@ -199,10 +199,18 @@ std::string ip_out_client::open_output()
 
 		INFO("Binding to path %s\n", bind_path.sun_path);
 		int ret = bind(m_listen_fd, (const struct sockaddr *) &bind_path, sizeof(bind_path));
-		if((ret == -1) && (errno == EADDRINUSE) && remove_stale_socket(sockpath))
+		if((ret == -1) && (errno == EADDRINUSE))
 		{
-			/*The name was taken by a leftover socket file, which is now removed. Try the same name again.*/
-			ret = bind(m_listen_fd, (const struct sockaddr *) &bind_path, sizeof(bind_path));
+			if(remove_stale_socket(sockpath))
+			{
+				/*The name was taken by a leftover socket file, which is now removed. Try the same name again.*/
+				ret = bind(m_listen_fd, (const struct sockaddr *) &bind_path, sizeof(bind_path));
+			}
+			else
+			{
+				/*remove_stale_socket() may have changed errno; the check below needs the result of bind().*/
+				errno = EADDRINUSE;
+			}
 		}
 		if(-1 == ret)
 		{
