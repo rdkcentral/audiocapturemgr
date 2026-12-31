@@ -81,8 +81,9 @@ static bool is_socket_path_in_use(const std::string &path)
 			break;
 		}
 	}
+	const bool read_failed = (ferror(fp) != 0);
 	fclose(fp);
-	return found;
+	return found || read_failed;
 }
 
 /* Remove a socket file left behind by a previous run (the session was never closed, so close_output() never ran).
