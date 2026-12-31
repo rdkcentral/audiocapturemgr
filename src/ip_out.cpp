@@ -24,9 +24,10 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <errno.h>
-
+#include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include "safec_lib.h"
@@ -52,6 +53,56 @@ static void * ip_out_thread_launcher(void * data)
     ptr->worker_thread();
     return NULL;
 }
+
+
+/* True if a live socket is bound to this path. Returns true when the answer is unknown,
+ * so that a socket is never removed unless it is certain that nobody owns it. */
+static bool is_socket_path_in_use(const std::string &path)
+{
+	FILE *fp = fopen("/proc/net/unix", "r");
+	if(fp == NULL)
+	{
+		return true;
+	}
+
+	bool found = false;
+	char line[512];
+	while(fgets(line, sizeof(line), fp))
+	{
+		size_t len = strlen(line);
+		while((len > 0) && ((line[len - 1] == '\n') || (line[len - 1] == ' ')))
+		{
+			line[--len] = '\0';
+		}
+		const char *last_field = strrchr(line, ' ');
+		if((last_field != NULL) && (path.compare(last_field + 1) == 0))
+		{
+			found = true;
+			break;
+		}
+	}
+	const bool read_failed = (ferror(fp) != 0);
+	fclose(fp);
+	return found || read_failed;
+}
+
+/* Remove a socket file left behind by a previous run (the session was never closed, so close_output() never ran).
+ * Only a socket file with no live socket behind it is removed. */
+static bool remove_stale_socket(const std::string &path)
+{
+	struct stat file_info;
+	if((lstat(path.c_str(), &file_info) != 0) || !S_ISSOCK(file_info.st_mode))
+	{
+		return false;
+	}
+	if(is_socket_path_in_use(path))
+	{
+		return false;
+	}
+	WARN("Removing stale socket file %s.\n", path.c_str());
+	return ((unlink(path.c_str()) == 0) || (errno == ENOENT));
+}
+
 
 ip_out_client::ip_out_client(q_mgr *mgr) : audio_capture_client(mgr), m_listen_fd(-1), m_write_fd(-1), m_num_connections(0)
 {
@@ -149,6 +200,19 @@ std::string ip_out_client::open_output()
 
 		INFO("Binding to path %s\n", bind_path.sun_path);
 		int ret = bind(m_listen_fd, (const struct sockaddr *) &bind_path, sizeof(bind_path));
+		if((ret == -1) && (errno == EADDRINUSE))
+		{
+			if(remove_stale_socket(sockpath))
+			{
+				/*The name was taken by a leftover socket file, which is now removed. Try the same name again.*/
+				ret = bind(m_listen_fd, (const struct sockaddr *) &bind_path, sizeof(bind_path));
+			}
+			else
+			{
+				/*remove_stale_socket() may have changed errno; the check below needs the result of bind().*/
+				errno = EADDRINUSE;
+			}
+		}
 		if(-1 == ret)
 		{
 			if(EADDRINUSE == errno)
@@ -170,6 +234,11 @@ std::string ip_out_client::open_output()
 			REPORT_IF_UNEQUAL(0, pthread_create(&m_thread, NULL, ip_out_thread_launcher, (void *) this));
 			break;
 		}
+	}
+
+	if(m_data_path.empty())
+	{
+		ERROR("Could not create the output socket. This session has no data path.\n");
 	}
 
 	unlock();
